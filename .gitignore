@@ -11,3 +11,6 @@ src-tauri/target/
 converts/
 *.key
 *.key.pub
+/package-output/
+/result
+/result-*

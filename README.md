@@ -14,18 +14,18 @@ metadata, and snapping. Drop in an `.osu`, `.osz`, or `.sm` and convert.
 
 ## Install
 
-Every package is generated from the same GitHub release with pinned SHA-256 checksums. The table makes
-the packaged version and channel explicit so stale repositories are easy to
-spot.
+Packages pin checksums from GitHub Releases. Availability depends on each channel;
+check the linked package or use a direct download if a registry is behind.
 
-| Package manager | Version | Install | Package |
-| --- | ---: | --- | --- |
-| Homebrew (app) | `1.9.0` | `brew install --cask kaanreal/tap/henkan` | [tap](https://github.com/kaanreal/homebrew-tap/blob/main/Casks/henkan.rb) |
-| Homebrew (CLI) | `1.9.0` | `brew install kaanreal/tap/henkan-cli` | [tap](https://github.com/kaanreal/homebrew-tap/blob/main/Formula/henkan-cli.rb) |
-| AUR | `1.9.0` | `yay -S henkan-bin` | [AUR](https://aur.archlinux.org/packages/henkan-bin) |
-| Nix | `1.9.0` | `nix run github:kaanreal/henkan` | [flake](packaging/nix/package.nix) |
-| winget | `1.9.0` | `winget install kaanreal.Henkan` | [community manifest](https://github.com/microsoft/winget-pkgs/tree/master/manifests/k/kaanreal/Henkan) |
-| Chocolatey | `1.9.0` | `choco install henkan` | [community package](https://community.chocolatey.org/packages/henkan) |
+| Channel | Install | Availability |
+| --- | --- | --- |
+| Homebrew desktop | `brew install --cask kaanreal/tap/henkan` | [Tap](https://github.com/kaanreal/homebrew-tap/blob/main/Casks/henkan.rb), Apple Silicon, macOS 12+. The v1.9.0 DMG is not notarized. |
+| Homebrew CLI | `brew install kaanreal/tap/henkan-cli` | [Tap](https://github.com/kaanreal/homebrew-tap/blob/main/Formula/henkan-cli.rb), built from source |
+| AUR | `yay -S henkan-bin` | [Package](https://aur.archlinux.org/packages/henkan-bin), x86-64 Linux; pending first publication |
+| Nix desktop | `nix run github:kaanreal/henkan` | [Project flake](flake.nix), x86-64 Linux |
+| Nix CLI | `nix run github:kaanreal/henkan#henkan-cli -- --help` | x86-64 Linux; [nixpkgs submission](https://github.com/NixOS/nixpkgs/pull/557821) is separate |
+| WinGet | `winget install --id kaanreal.Henkan --exact` | [Community manifest](https://github.com/microsoft/winget-pkgs/tree/master/manifests/k/kaanreal/Henkan), Windows x64 |
+| Chocolatey | `choco install henkan` | [Community package](https://community.chocolatey.org/packages/henkan), Windows x64; use WinGet or the direct v1.9.0 installer while the approved version is behind |
 
 Prefer a standalone installer? Download the AppImage, DMG, or Windows setup
 executable from [GitHub Releases](https://github.com/kaanreal/henkan/releases/latest).

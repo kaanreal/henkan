@@ -1,50 +1,62 @@
 name: Release & Build
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to rebuild (for example v1.7.0)"
+        description: "Existing release tag to build (for example v1.9.0)"
         required: true
         type: string
       source_ref:
-        description: Optional source commit to validate before replacing a release
+        description: Optional source ref to test without uploading
         required: false
         type: string
       publish_assets:
-        description: Upload built assets to the release
+        description: Upload built assets to the draft or empty release
         default: true
         type: boolean
 
 concurrency:
-  group: release-${{ inputs.tag || github.event.release.tag_name || github.ref }}
+  group: release-${{ inputs.tag }}
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  release-policy:
+  validate:
     runs-on: ubuntu-latest
     outputs:
-      current: ${{ steps.policy.outputs.current }}
+      version: ${{ steps.release.outputs.version }}
     steps:
-      - name: Check whether this is the newest stable release
-        id: policy
+      - name: Validate release and build inputs
+        id: release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
-        shell: bash
+          RELEASE_TAG: ${{ inputs.tag }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          UPLOAD: ${{ inputs.publish_assets }}
         run: |
           set -euo pipefail
-          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"
-          newest="$(printf '%s\n' "$tags" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
-          echo "current=$([ "$RELEASE_TAG" = "$newest" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            printf 'Unsupported release tag: %s\n' "$RELEASE_TAG" >&2
+            exit 1
+          fi
+          if [[ "$UPLOAD" == true && ( -n "$SOURCE_REF" || "$GITHUB_REF" != refs/heads/main ) ]]; then
+            printf 'To upload, run from main and build from the release tag.\n' >&2
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --silent
+          release="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets)"
+          if [[ "$UPLOAD" == true ]] && ! jq -e '.assets | length == 0' <<< "$release" >/dev/null; then
+            printf 'This release already has assets. Use Restore Release Assets to recover original files.\n' >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
 
   build:
-    if: ${{ github.event_name == 'release' || inputs.tag != '' }}
+    needs: validate
     strategy:
       matrix:
         include:
@@ -63,27 +75,27 @@ jobs:
 
     runs-on: ${{ matrix.os }}
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      VERSION: ${{ needs.validate.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.source_ref || inputs.tag || github.event.release.tag_name }}
+          ref: ${{ inputs.source_ref || format('refs/tags/{0}', inputs.tag) }}
+          persist-credentials: false
 
       - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
 
-      - name: Validate release tag
-        id: version
+      - name: Verify the application version
+        if: inputs.publish_assets
         shell: bash
         run: |
-          set -euo pipefail
-          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "Unsupported release tag: $RELEASE_TAG" >&2
-            exit 1
-          fi
-          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const { version } = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8"));
+            if (version !== process.env.VERSION) throw new Error(`Tag version ${process.env.VERSION} does not match app version ${version}`);
+          '
 
       - name: Install Rust
         run: |
@@ -112,18 +124,29 @@ jobs:
           echo "CFLAGS=-I$RUNNER_TEMP/sse2neon" >> "$GITHUB_ENV"
 
       - name: Build Tauri release
-        run: npm run tauri build -- --features minacalc --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+        shell: bash
         env:
           APTABASE_KEY: ${{ secrets.APTABASE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ matrix.os == 'macos-latest' && inputs.publish_assets && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ matrix.os == 'macos-latest' && inputs.publish_assets && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ matrix.os == 'macos-latest' && inputs.publish_assets && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ matrix.os == 'macos-latest' && inputs.publish_assets && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ matrix.os == 'macos-latest' && inputs.publish_assets && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ matrix.os == 'macos-latest' && inputs.publish_assets && secrets.APPLE_TEAM_ID || '' }}
+        run: |
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            [[ -n "${!name}" ]] || unset "$name"
+          done
+          npm run tauri build -- --features minacalc --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       - name: Rename artifacts for clean filenames
         shell: bash
         run: |
           set -euo pipefail
           BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
-          VERSION="${{ steps.version.outputs.version }}"
+          export LC_ALL=C
 
           case "${{ matrix.platform-name }}" in
             linux-x86_64) SHORT="linux" ;;
@@ -156,15 +179,20 @@ jobs:
           path: src-tauri/target/${{ matrix.target }}/release/bundle
 
   generate-updater-json:
-    needs: [build]
-    if: ${{ needs.build.result == 'success' }}
+    needs: [build, validate]
+    if: inputs.publish_assets
     runs-on: ubuntu-latest
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      VERSION: ${{ needs.validate.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.source_ref || inputs.tag || github.event.release.tag_name }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
 
       - name: Download all platform bundles
         uses: actions/download-artifact@v8
@@ -175,10 +203,9 @@ jobs:
       - name: Create updater.json
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.MY_RELEASE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          VERSION="${RELEASE_TAG#v}"
           gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" --json body -q .body > release-notes.md
           node scripts/generate-updater-manifest.mjs \
             --bundles bundles \
@@ -197,17 +224,13 @@ jobs:
 
   publish:
     needs: [build, generate-updater-json]
-    if: ${{ needs.build.result == 'success' && needs.generate-updater-json.result == 'success' && (github.event_name == 'release' || inputs.publish_assets) }}
+    if: inputs.publish_assets
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      RELEASE_TAG: ${{ inputs.tag }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.source_ref || inputs.tag || github.event.release.tag_name }}
-
       - name: Download all platform bundles
         uses: actions/download-artifact@v8
         with:
@@ -222,78 +245,15 @@ jobs:
 
       - name: Upload to Release
         env:
-          GH_TOKEN: ${{ secrets.MY_RELEASE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          FILES=$(find bundles -type f \( -name '*.exe' -o -name '*.exe.sig' -o -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' -o -name '*.AppImage' -o -name '*.AppImage.sig' -o -name '*.AppImage.tar.gz' -o -name '*.AppImage.tar.gz.sig' \))
-          gh release upload "$RELEASE_TAG" updater.json $FILES --clobber
-
-  sync-release-metadata:
-    needs: [publish, release-policy]
-    if: ${{ needs.publish.result == 'success' && needs.release-policy.outputs.current == 'true' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
-      RELEASE_PUBLISHED_AT: ${{ github.event.release.published_at }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: main
-          fetch-depth: 0
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-
-      - name: Synchronize release notes and package snapshots
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.MY_RELEASE_TOKEN }}
-        run: |
-          set -euo pipefail
-          VERSION="${RELEASE_TAG#v}"
-          RELEASE_URL="https://github.com/${{ github.repository }}/releases/download/$RELEASE_TAG"
-          checksum() { curl -fsSL "$1" | sha256sum | cut -d' ' -f1; }
-
-          gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" --json body -q .body > release-notes.md
-
-          RELEASE_DATE="${RELEASE_PUBLISHED_AT%%T*}"
-          if [ -z "$RELEASE_DATE" ]; then RELEASE_DATE="$(date -u +%F)"; fi
-
-          PREVIOUS_TAG=""
-          while IFS= read -r candidate; do
-            if [ "$candidate" != "$RELEASE_TAG" ] && [ "$(printf '%s\n' "$candidate" "$RELEASE_TAG" | sort -V | tail -n1)" = "$RELEASE_TAG" ]; then
-              PREVIOUS_TAG="$candidate"
-              break
-            fi
-          done < <(gh release list --repo "${{ github.repository }}" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName,publishedAt --jq '.[].tagName' | sort -Vr)
-
-          node scripts/sync-release-notes.mjs \
-            --repository="${{ github.repository }}" \
-            --version="$VERSION" \
-            --tag="$RELEASE_TAG" \
-            --previous-tag="$PREVIOUS_TAG" \
-            --date="$RELEASE_DATE" \
-            --notes-file=release-notes.md
-
-          node scripts/sync-package-metadata.mjs \
-            --version="$VERSION" \
-            --sourceSha="$(checksum "https://github.com/${{ github.repository }}/archive/refs/tags/$RELEASE_TAG.tar.gz")" \
-            --dmgSha="$(checksum "$RELEASE_URL/Henkan-v$VERSION-macos.dmg")" \
-            --installerSha="$(checksum "$RELEASE_URL/Henkan-v$VERSION-windows-setup.exe")" \
-            --appimageSha="$(checksum "$RELEASE_URL/Henkan-v$VERSION-linux.AppImage")" \
-            --releaseDate="$RELEASE_DATE"
-
-      - name: Commit synchronized release metadata
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add CHANGELOG.md README.md packaging/
-          git diff --cached --quiet && exit 0
-          git commit -m "🌸 sync release v${RELEASE_TAG#v}"
-          git push origin HEAD:main
+          release="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets)"
+          mapfile -d '' -t files < <(find bundles -type f \( -name '*.exe' -o -name '*.exe.sig' -o -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' -o -name '*.AppImage' -o -name '*.AppImage.sig' -o -name '*.AppImage.tar.gz' -o -name '*.AppImage.tar.gz.sig' \) -print0)
+          if jq -e '.assets | length == 0' <<< "$release" >/dev/null; then
+            gh release upload "$RELEASE_TAG" updater.json "${files[@]}" --repo "$GITHUB_REPOSITORY"
+          else
+            printf 'This release already has assets; refusing to overwrite them.\n' >&2
+            exit 1
+          fi
