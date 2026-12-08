@@ -1,12 +1,11 @@
 {
   appimageTools,
-  autoPatchelfHook,
   fetchurl,
   ffmpeg-headless,
+  glibc,
   lib,
-  makeWrapper,
   stdenv,
-  stdenvNoCC,
+  writeShellScriptBin,
 }:
 
 let
@@ -43,21 +42,14 @@ appimageTools.wrapType2 {
     done
   '';
 
-  passthru.cli = stdenvNoCC.mkDerivation {
-    pname = "henkan-cli";
+  passthru.cli = (writeShellScriptBin "henkan-cli" ''
+    export PATH=${lib.makeBinPath [ ffmpeg-headless ]}:"$PATH"
+    # Rewriting the released executable's ELF headers can cause a startup crash.
+    exec ${glibc}/lib/ld-linux-x86-64.so.2 \
+      --library-path ${lib.makeLibraryPath [ stdenv.cc.cc.lib glibc ]} \
+      ${appimageContents}/usr/bin/henkan-cli "$@"
+  '').overrideAttrs {
     inherit version;
-    dontUnpack = true;
-    nativeBuildInputs = [
-      autoPatchelfHook
-      makeWrapper
-    ];
-    buildInputs = [ stdenv.cc.cc.lib ];
-    installPhase = ''
-      runHook preInstall
-      install -Dm755 ${appimageContents}/usr/bin/henkan-cli "$out/bin/henkan-cli"
-      wrapProgram "$out/bin/henkan-cli" --prefix PATH : ${lib.makeBinPath [ ffmpeg-headless ]}
-      runHook postInstall
-    '';
     meta = meta // {
       description = "Command-line osu!mania and Etterna map converter";
       mainProgram = "henkan-cli";
