@@ -7,6 +7,7 @@ pkgdesc='osu!mania to Etterna and StepMania converter (desktop and CLI)'
 arch=('x86_64')
 url='https://github.com/kaanreal/henkan'
 license=('MIT')
+depends=('bash' 'ffmpeg' 'gcc-libs' 'glibc')
 provides=('henkan')
 conflicts=('henkan')
 options=('!strip')
@@ -28,7 +29,8 @@ package() {
   install -d "$pkgdir/opt/henkan" "$pkgdir/usr/bin"
   cp -a squashfs-root/. "$pkgdir/opt/henkan/"
 
-  ln -s /opt/henkan/AppRun "$pkgdir/usr/bin/henkan"
+  printf '%s\n' '#!/bin/sh' 'exec /opt/henkan/AppRun "$@"' > "$pkgdir/usr/bin/henkan"
+  chmod 755 "$pkgdir/usr/bin/henkan"
   ln -s /opt/henkan/usr/bin/henkan-cli "$pkgdir/usr/bin/henkan-cli"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 

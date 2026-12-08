@@ -1,34 +1,12 @@
 name: Publish to Package Managers
 
 on:
-  workflow_call:
-    inputs:
-      version:
-        description: Release tag to publish
-        required: true
-        type: string
-      target:
-        description: Package manager to publish
-        required: false
-        default: all
-        type: string
-    secrets:
-      AUR_SSH_PRIVATE_KEY:
-        required: false
-      CHOCOLATEY_API_KEY:
-        required: false
-      HOMEBREW_TAP_TOKEN:
-        required: false
-      MY_RELEASE_TOKEN:
-        required: false
-      NIXPKGS_GITHUB_TOKEN:
-        required: false
-      WINGET_GITHUB_TOKEN:
-        required: false
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       version:
-        description: Release tag to publish (for example v1.6.1)
+        description: Stable release tag (for example v1.9.0)
         required: true
         type: string
       target:
@@ -41,66 +19,147 @@ on:
           - aur
           - chocolatey
           - homebrew
-          - nixpkgs
           - winget
+      dry_run:
+        description: Generate package files without submitting them
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      managers: ${{ steps.release.outputs.managers }}
+    steps:
+      - name: Select package managers
+        id: release
+        shell: bash
+        env:
+          TAG: ${{ inputs.version || github.event.release.tag_name }}
+          TARGET: ${{ inputs.target || 'all' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            printf 'Invalid stable release tag: %s\n' "$TAG" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main ]]; then
+            printf 'Run package publication from main.\n' >&2
+            exit 1
+          fi
+          managers=$(jq -cn --arg target "$TARGET" '[
+            {name:"aur", runner:"ubuntu-latest", secret:"AUR_SSH_PRIVATE_KEY"},
+            {name:"chocolatey", runner:"windows-latest", secret:"CHOCOLATEY_API_KEY"},
+            {name:"homebrew", runner:"ubuntu-latest", secret:"HOMEBREW_TAP_TOKEN"},
+            {name:"winget", runner:"ubuntu-latest", secret:"WINGET_GITHUB_TOKEN"}
+          ] | map(select($target == "all" or .name == $target))')
+          printf 'tag=%s\nmanagers=%s\n' "$TAG" "$managers" >> "$GITHUB_OUTPUT"
+
   publish:
+    needs: plan
+    name: ${{ matrix.manager.name }}
+    runs-on: ${{ matrix.manager.runner }}
+    timeout-minutes: 15
+    concurrency:
+      group: publish-${{ matrix.manager.name }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
-        manager: [homebrew, winget, chocolatey, aur, nixpkgs]
-    runs-on: ubuntu-latest
-    env:
-      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-      CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
-      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-      NIXPKGS_GITHUB_TOKEN: ${{ secrets.NIXPKGS_GITHUB_TOKEN || secrets.MY_RELEASE_TOKEN }}
-      WINGET_GITHUB_TOKEN: ${{ secrets.WINGET_GITHUB_TOKEN }}
+        manager: ${{ fromJSON(needs.plan.outputs.managers) }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
-
-      - name: Resolve release and checksums
-        id: release
-        if: inputs.target == 'all' || inputs.target == matrix.manager
-        shell: bash
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Generate package files
+        if: inputs.dry_run
         env:
-          TAG: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.tag }}
+        run: packaging/publish.sh "${{ matrix.manager.name }}"
+      - uses: actions/upload-artifact@v7
+        if: inputs.dry_run
+        with:
+          name: package-${{ matrix.manager.name }}
+          path: package-output/
+          if-no-files-found: error
+      - name: Smoke-test Chocolatey install and uninstall
+        if: inputs.dry_run && matrix.manager.name == 'chocolatey'
+        shell: pwsh
+        working-directory: package-output/chocolatey
+        run: |
+          choco install henkan --source . --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $app = Join-Path $env:LOCALAPPDATA 'Henkan\Henkan.exe'
+          if (-not (Test-Path $app)) { throw 'Henkan.exe was not installed' }
+          choco uninstall henkan --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path $app) { throw 'Henkan.exe was not removed' }
+      - name: Submit package
+        if: '!inputs.dry_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_PUBLISH_KEY: ${{ secrets[matrix.manager.secret] }}
+          VERSION: ${{ needs.plan.outputs.tag }}
+          DRY_RUN: 'false'
+        run: |
+          if [[ -z "$PACKAGE_PUBLISH_KEY" ]]; then
+            printf 'Missing repository secret %s.\n' '${{ matrix.manager.secret }}' >&2
+            exit 1
+          fi
+          packaging/publish.sh "${{ matrix.manager.name }}"
+
+  sync-snapshots:
+    needs: plan
+    if: github.event_name == 'release' || (inputs.target == 'all' && !inputs.dry_run)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: sync-package-snapshots
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.plan.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Synchronize release notes and package snapshots
+        shell: bash
         run: |
           set -euo pipefail
-          version="${TAG#v}"
-          release="https://github.com/${{ github.repository }}/releases/download/$TAG"
-          checksum() { curl -fsSL "$1" | sha256sum | cut -d' ' -f1; }
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          source_sha="$(checksum "https://github.com/${{ github.repository }}/archive/refs/tags/$TAG.tar.gz")"
-          dmg_sha="$(checksum "$release/Henkan-v$version-macos.dmg")"
-          installer_sha="$(checksum "$release/Henkan-v$version-windows-setup.exe")"
-          appimage_sha="$(checksum "$release/Henkan-v$version-linux.AppImage")"
-          echo "source=$source_sha" >> "$GITHUB_OUTPUT"
-          echo "dmg=$dmg_sha" >> "$GITHUB_OUTPUT"
-          echo "installer=$installer_sha" >> "$GITHUB_OUTPUT"
-          echo "appimage=$appimage_sha" >> "$GITHUB_OUTPUT"
-
-      - name: Publish Homebrew tap
-        if: matrix.manager == 'homebrew' && env.HOMEBREW_TAP_TOKEN != '' && (inputs.target == 'all' || inputs.target == 'homebrew')
-        run: packaging/ci-publish.sh homebrew "${{ steps.release.outputs.tag }}" "${{ steps.release.outputs.source }}" "${{ steps.release.outputs.dmg }}" "${{ steps.release.outputs.installer }}" "${{ steps.release.outputs.appimage }}"
-
-      - name: Submit winget manifest
-        if: matrix.manager == 'winget' && env.WINGET_GITHUB_TOKEN != '' && (inputs.target == 'all' || inputs.target == 'winget')
-        run: packaging/ci-publish.sh winget "${{ steps.release.outputs.tag }}" "${{ steps.release.outputs.source }}" "${{ steps.release.outputs.dmg }}" "${{ steps.release.outputs.installer }}" "${{ steps.release.outputs.appimage }}"
-
-      - name: Publish Chocolatey package
-        if: matrix.manager == 'chocolatey' && env.CHOCOLATEY_API_KEY != '' && (inputs.target == 'all' || inputs.target == 'chocolatey')
-        run: packaging/ci-publish.sh chocolatey "${{ steps.release.outputs.tag }}" "${{ steps.release.outputs.source }}" "${{ steps.release.outputs.dmg }}" "${{ steps.release.outputs.installer }}" "${{ steps.release.outputs.appimage }}"
-
-      - name: Publish AUR package
-        if: matrix.manager == 'aur' && env.AUR_SSH_PRIVATE_KEY != '' && (inputs.target == 'all' || inputs.target == 'aur')
-        run: packaging/ci-publish.sh aur "${{ steps.release.outputs.tag }}" "${{ steps.release.outputs.source }}" "${{ steps.release.outputs.dmg }}" "${{ steps.release.outputs.installer }}" "${{ steps.release.outputs.appimage }}"
-
-      - name: Submit nixpkgs update
-        if: matrix.manager == 'nixpkgs' && env.NIXPKGS_GITHUB_TOKEN != '' && (inputs.target == 'all' || inputs.target == 'nixpkgs')
-        run: packaging/ci-publish.sh nixpkgs "${{ steps.release.outputs.tag }}" "${{ steps.release.outputs.source }}" "${{ steps.release.outputs.dmg }}" "${{ steps.release.outputs.installer }}" "${{ steps.release.outputs.appimage }}"
+          packaging/publish.sh snapshot
+          metadata="$(gh release view "$VERSION" --json body,publishedAt)"
+          jq -r '.body' <<< "$metadata" > "$RUNNER_TEMP/release-notes.md"
+          release_date="$(jq -r '.publishedAt | split("T")[0]' <<< "$metadata")"
+          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))')"
+          previous="$(printf '%s\n' "$tags" | sort -Vr | awk -v tag="$VERSION" '$0 == tag { getline; print; exit }')"
+          node scripts/sync-release-notes.mjs \
+            --repository="$GITHUB_REPOSITORY" --version="${VERSION#v}" --tag="$VERSION" \
+            --previous-tag="$previous" --date="$release_date" --notes-file="$RUNNER_TEMP/release-notes.md"
+          npm run audit:packages
+      - name: Commit synchronized release metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          git add CHANGELOG.md packaging/
+          if ! git diff --cached --quiet; then
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Sync release $VERSION"
+            git push origin HEAD:main
+          fi

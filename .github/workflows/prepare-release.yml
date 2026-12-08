@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ inputs.version }}
-      GH_TOKEN: ${{ secrets.MY_RELEASE_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -50,9 +50,12 @@ jobs:
           fi
 
           TAG="v$VERSION"
-          if git ls-remote --exit-code origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            echo "The tag $TAG already exists." >&2
+          if git ls-remote --exit-code origin "refs/tags/$TAG" >/dev/null; then
+            printf 'The tag %s already exists.\n' "$TAG" >&2
             exit 1
+          else
+            status=$?
+            [[ "$status" == 2 ]] || exit "$status"
           fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "A GitHub release for $TAG already exists." >&2
@@ -109,9 +112,10 @@ jobs:
 
           -
           EOF
+          git push origin "$commit:refs/tags/$TAG"
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --target "$commit" \
+            --verify-tag \
             --draft \
             --title "$TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md"

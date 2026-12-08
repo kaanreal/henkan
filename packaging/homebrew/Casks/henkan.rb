@@ -4,7 +4,7 @@ cask "henkan" do
 
   url "https://github.com/kaanreal/henkan/releases/download/v#{version}/Henkan-v#{version}-macos.dmg"
   name "Henkan"
-  desc "osu!mania to Etterna and StepMania converter"
+  desc "Beatmap converter for osu!mania, Etterna, and StepMania"
   homepage "https://henkan.kaan.moe/"
 
   livecheck do
@@ -12,13 +12,14 @@ cask "henkan" do
     strategy :github_latest
   end
 
-  depends_on macos: ">= :monterey"
+  depends_on arch: :arm64
+  depends_on macos: :monterey
 
   app "Henkan.app"
 
   zap trash: [
+    "~/.config/henkan",
     "~/Library/Application Support/com.henkan.desktop",
     "~/Library/Saved Application State/com.henkan.desktop.savedState",
-    "~/.config/henkan",
   ]
 end

@@ -5,7 +5,7 @@ review and safest to release.
 
 ## Before you start
 
-- Node.js 20 or newer
+- Node.js 22.12 or newer
 - Rust stable
 - Platform prerequisites for [Tauri](https://v2.tauri.app/start/prerequisites/)
 
@@ -33,18 +33,22 @@ If you change Rust formatting, also run `cargo fmt --check` from `src-tauri`.
 
 ## Releasing
 
-Releases are deliberately separate from everyday commits. From the `main`
-branch, run the **Prepare Release** workflow and enter the exact stable version
-you want, such as `1.8.0`. The workflow updates the synchronized application
-version files, commits `prepare v1.8.0`, and creates a draft GitHub Release.
+1. From `main`, run **Prepare Release** with an exact stable version, such as
+   `1.10.0`. It synchronizes the app version files, pushes the tag, and opens a
+   draft GitHub Release.
+2. Write the draft release notes. From `main`, run **Release & Build** with the
+   tag and asset upload enabled. It builds from that tag and stages the bundles
+   and updater manifest on the draft. The updater uses the draft notes,
+   so finalize them before building.
+3. Check the draft downloads, then publish it in GitHub. **Publish to Package
+   Managers** submits AUR, Chocolatey, Homebrew, and WinGet independently, and
+   synchronizes the checked-in recipes and `CHANGELOG.md` on `main`.
 
-Edit the draft body yourself, then publish it. Publishing starts the signed
-Windows, macOS, and Linux builds, uploads the bundles and updater manifest, and
-publishes the package-manager updates. The same release body is copied into the
-updater manifest and the top of `CHANGELOG.md`.
-
-The release workflow never infers a version or release notes from commit
-subjects.
+Never replace an asset or move a tag after publication: package managers pin the
+original checksums. Use a new version for a different build, or **Restore Release
+Assets** to recover missing original files. If you publish using the Actions
+`GITHUB_TOKEN` (including a recovery workflow), GitHub does not trigger other
+workflows; dispatch **Publish to Package Managers** manually.
 
 ## A calm contribution flow
 
@@ -85,18 +89,24 @@ convention.
 
 Please do not hand-edit generated files in `src/wasm/`; use `npm run build:wasm`.
 
-### Release rebuilds and package publication
+### Package publication and retries
 
-Rebuild an existing tag with **Release & Build**. Historical rebuilds only
-restore that release's downloads; they do not roll the package snapshots back.
-Only the newest stable release synchronizes package metadata on `main`.
+**Publish to Package Managers** accepts a stable tag and one manager (or `all`).
+It defaults to a dry run and saves the generated files as workflow artifacts.
+Uncheck **dry run** to submit the newest stable release. Older tags can be
+rendered for inspection, not submitted. Each manager needs only its own release
+assets, so a failed submission does not block the others.
 
-After verifying a release, run **Publish to Package Managers** separately and
-select the intended version and manager. Each manager has its own job, so a
-registry or token failure does not block other managers or the app release.
-The winget publisher synchronizes its fork before pushing a manifest branch;
-its token must have permission to update the fork and open upstream PRs.
+| Channel | Setup and what success means |
+| --- | --- |
+| Homebrew | `HOMEBREW_TAP_TOKEN` needs write access to `kaanreal/homebrew-tap`. Success updates the tap; it does not submit to Homebrew core. For Gatekeeper, configure the macOS builder with `APPLE_CERTIFICATE` (single-line base64 Developer ID `.p12`), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD` (app-specific), and `APPLE_TEAM_ID`. Tauri updater signatures alone do not notarize the app. |
+| Chocolatey | `CHOCOLATEY_API_KEY` must belong to a maintainer of `henkan`. Windows CI uses `choco pack` and `choco push`. A successful push only submits the version; check the package's moderation and verification status before retrying. Do not disable checksum checks if an older installer has changed. |
+| AUR | Register the public half of `AUR_SSH_PRIVATE_KEY` on the AUR account. For the first publication, confirm ownership of the package name and review AUR submission rules. The payload is `packaging/aur/`. |
+| WinGet | `WINGET_GITHUB_TOKEN` must be able to synchronize and write to `kaanreal/winget-pkgs` and open upstream PRs. Success opens a PR or finds an existing submission; the new version is available once it merges. |
+| Nix | The checked-in `flake.nix` and `flake.lock` provide desktop and CLI packages for x86-64 Linux. Validate with `nix build .#henkan` and `nix run .#henkan-cli -- --help`. Refresh the existing nixpkgs PR separately after testing; don't overwrite reviewer changes. |
 
-Windows Etterna detection uses native Windows APIs for process and open-audio
-lookup, with `nowplaying.txt` as a metadata fallback. It does not launch
-PowerShell, Command Prompt, or tasklist.
+`packaging/` contains the checked-in recipes for the latest stable release, not
+a registry status report. `scripts/sync-package-metadata.mjs` renders both the
+checked-in snapshots and the files sent to each registry. To generate a single
+recipe locally without publishing, run `VERSION=v1.9.0 packaging/publish.sh
+homebrew` (requires `gh`, `jq`, and Node.js; Chocolatey also requires `choco`).
